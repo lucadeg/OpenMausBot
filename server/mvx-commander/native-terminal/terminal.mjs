@@ -10,7 +10,31 @@ const require=createRequire(import.meta.url);
 const fail=code=>{throw Object.assign(new Error(code),{code})};
 const valid=(n,min,max)=>Number.isSafeInteger(n)&&n>=min&&n<=max;
 const ownerOK=o=>typeof o==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(o);
-const terminal=s=>s.state==='exited';
+const terminal=s=>s.state==='exited'||s.state==='failed';
+// Version-specific workaround, not a generic node-pty API. The output close event
+// has fired before this runs; do not kill an already exited shell or discard live data.
+async function releaseWindowsResources(child){
+ if(process.platform!=='win32')return;
+ const agent=child._agent,connection=agent?._conoutSocketWorker,worker=connection?._worker;
+ if(!agent?._inSocket||!agent?._outSocket||!connection||typeof connection.dispose!=='function'||!worker||typeof worker.threadId!=='number'||typeof worker.once!=='function')fail('NATIVE_TEARDOWN_UNSUPPORTED');
+ agent._inSocket.destroy();agent._outSocket.destroy();
+ if(worker.threadId===-1)return;
+ await new Promise((resolve,reject)=>{
+  let timer;
+  const cleanup=()=>{clearTimeout(timer);worker.removeListener('exit',onExit);worker.removeListener('error',onError)};
+  const onExit=()=>{cleanup();resolve()};
+  const onError=()=>{cleanup();reject(Object.assign(new Error('NATIVE_WORKER_ERROR'),{code:'NATIVE_WORKER_ERROR'}))};
+  worker.once('exit',onExit);worker.once('error',onError);
+  timer=setTimeout(()=>{cleanup();reject(Object.assign(new Error('NATIVE_TEARDOWN_TIMEOUT'),{code:'NATIVE_TEARDOWN_TIMEOUT'}))},5000);
+  try{if(worker.threadId===-1)onExit();else if(!connection._isDisposed)connection.dispose()}catch(e){cleanup();reject(e)}
+ });
+}
+async function boundedDone(s){
+ let timer;
+ try{await Promise.race([s.done,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(new Error('TERMINATION_UNCONFIRMED'),{code:'TERMINATION_UNCONFIRMED'})),12000)})])}
+ finally{clearTimeout(timer)}
+ if(s.state==='failed')fail('NATIVE_TEARDOWN_FAILED');
+}
 function dimensions(cols,rows){if(!valid(cols,2,500)||!valid(rows,2,200))fail('INVALID_SIZE')}
 export async function createNativeTerminal({workspace,programs,maxActive=4,maxSessions=32,maxOutputChars=131072,maxInputChars=16384,maxTotalInputChars=1048576,maxWaiters=8}={}){
  if(typeof workspace!=='string'||!isAbsolute(workspace))fail('INVALID_ROOT');
@@ -29,10 +53,11 @@ export async function createNativeTerminal({workspace,programs,maxActive=4,maxSe
  // No arbitrary parent environment, executable, arguments, or cwd accepted from a session caller.
  const env={TERM:'xterm-256color'};
  for(const k of ['SystemRoot','SYSTEMROOT','WINDIR','LANG','LC_ALL'])if(typeof process.env[k]==='string')env[k]=process.env[k];
+ if(require('node-pty/package.json').version!=='1.1.0')fail('UNSUPPORTED_PTY_VERSION');
  const pty=require('node-pty'),sessions=new Map();
  let closed=false,closePromise;
  const get=(owner,id)=>{const s=sessions.get(id);if(!s||s.owner!==owner)fail('SESSION_NOT_FOUND');return s};
- const view=s=>({id:s.id,program:s.program,pid:s.child.pid,state:s.state,cols:s.cols,rows:s.rows,exitCode:s.exitCode,signal:s.signal,reason:s.reason,terminationUnconfirmed:s.terminationUnconfirmed,inputChars:s.inputChars,createdAt:s.createdAt});
+ const view=s=>({id:s.id,program:s.program,pid:s.child.pid,state:s.state,cols:s.cols,rows:s.rows,exitCode:s.exitCode,signal:s.signal,reason:s.reason,terminationUnconfirmed:s.terminationUnconfirmed,cleanupError:s.cleanupError,inputChars:s.inputChars,createdAt:s.createdAt});
  function snapshot(s,{cursor=0,maxChars=65536}={}){
   if(!valid(cursor,0,s.total)||!valid(maxChars,1,1048576))fail('INVALID_READ');
   const first=s.total-s.text.length,start=Math.max(first,cursor),end=Math.min(s.total,start+maxChars);
@@ -56,7 +81,7 @@ export async function createNativeTerminal({workspace,programs,maxActive=4,maxSe
   });
  }
  function stop(s,reason){
-  if(terminal(s)||s.reason!==null)return;
+  if(s.state!=='running'||s.reason!==null)return;
   s.reason=reason;s.terminationUnconfirmed=true;
   try{s.child.kill()}catch{/* exit event remains the only confirmation */}
  }
@@ -72,12 +97,19 @@ export async function createNativeTerminal({workspace,programs,maxActive=4,maxSe
   if(sessions.size>=maxSessions)fail('SESSION_LIMIT');
   if([...sessions.values()].filter(s=>!terminal(s)).length>=maxActive)fail('ACTIVE_LIMIT');
   const child=pty.spawn(p.executable,[...p.args],{name:'xterm-256color',cwd:root,env:{...env},cols,rows,...(process.platform==='win32'?{useConpty:true,useConptyDll:true}:{})});
-  const s={id:randomUUID(),owner,program,child,cols,rows,state:'running',createdAt:new Date().toISOString(),exitCode:null,signal:null,reason:null,terminationUnconfirmed:false,text:'',total:0,inputChars:0,waiters:new Set()};
+  let resolveDone;const done=new Promise(resolve=>{resolveDone=resolve});
+  const s={id:randomUUID(),owner,program,child,cols,rows,state:'running',createdAt:new Date().toISOString(),exitCode:null,signal:null,reason:null,terminationUnconfirmed:false,cleanupError:null,text:'',total:0,inputChars:0,waiters:new Set(),done};
   sessions.set(s.id,s);
   const data=child.onData(chunk=>{s.total+=chunk.length;s.text=(s.text+chunk).slice(-maxOutputChars);notify(s)});
   const exit=child.onExit(event=>{
-   clearTimeout(s.timer);s.state='exited';s.exitCode=event.exitCode;s.signal=event.signal??null;s.reason??='EXITED';s.terminationUnconfirmed=false;
+   if(s.state!=='running')return;
+   clearTimeout(s.timer);s.state='closing';s.exitCode=event.exitCode;s.signal=event.signal??null;s.reason??='EXITED';s.terminationUnconfirmed=true;
    notify(s);data.dispose();exit.dispose();
+   void (async()=>{
+    try{await releaseWindowsResources(child);s.state='exited';s.terminationUnconfirmed=false}
+    catch(e){s.state='failed';s.cleanupError=typeof e?.code==='string'?e.code:'NATIVE_TEARDOWN_FAILED';closed=true}
+    finally{resolveDone();notify(s)}
+   })();
   });
   s.timer=setTimeout(()=>stop(s,'TIMEOUT'),timeoutMs);
   return view(s);
@@ -85,7 +117,7 @@ export async function createNativeTerminal({workspace,programs,maxActive=4,maxSe
  function close(){
   if(closePromise)return closePromise;closed=true;
   const active=[...sessions.values()].filter(s=>!terminal(s));for(const s of active)stop(s,'MANAGER_CLOSED');
-  closePromise=Promise.all(active.map(async s=>{const r=await wait(s,{timeoutMs:5000},()=>view(s),terminal);if(r.timedOut)fail('TERMINATION_UNCONFIRMED')})).then(()=>undefined);
+  closePromise=Promise.all([...sessions.values()].map(boundedDone)).then(()=>undefined);
   return closePromise;
  }
  return Object.freeze({
@@ -96,12 +128,12 @@ export async function createNativeTerminal({workspace,programs,maxActive=4,maxSe
   waitOutput:async(owner,id,opts={})=>{const s=get(owner,id);return wait(s,opts,()=>snapshot(s,opts),r=>r.text.length>0||r.droppedChars>0||terminal(r))},
   waitExit:async(owner,id,opts={})=>{const s=get(owner,id);return wait(s,opts,()=>view(s),terminal)},
   write:async(owner,id,text)=>{
-   const s=get(owner,id);if(terminal(s)||s.reason!==null)fail('INPUT_CLOSED');
+   const s=get(owner,id);if(s.state!=='running'||s.reason!==null)fail('INPUT_CLOSED');
    if(typeof text!=='string')fail('INVALID_INPUT');if(text.length>maxInputChars)fail('INPUT_LIMIT');if(text.length>maxTotalInputChars-s.inputChars)fail('TOTAL_INPUT_LIMIT');
    s.inputChars+=text.length;s.child.write(text);return {submittedChars:text.length};
   },
-  resize:async(owner,id,cols,rows)=>{const s=get(owner,id);dimensions(cols,rows);if(terminal(s)||s.reason!==null)fail('SESSION_CLOSED');s.child.resize(cols,rows);s.cols=cols;s.rows=rows;return view(s)},
+  resize:async(owner,id,cols,rows)=>{const s=get(owner,id);dimensions(cols,rows);if(s.state!=='running'||s.reason!==null)fail('SESSION_CLOSED');s.child.resize(cols,rows);s.cols=cols;s.rows=rows;return view(s)},
   cancel:async(owner,id)=>{const s=get(owner,id);stop(s,'CANCELLED');return view(s)},
-  dispose:async(owner,id)=>{const s=get(owner,id);if(!terminal(s))fail('SESSION_ACTIVE');sessions.delete(id);return {disposed:true}}
+  dispose:async(owner,id)=>{const s=get(owner,id);if(!terminal(s))fail('SESSION_ACTIVE');if(s.state==='failed')fail('NATIVE_TEARDOWN_FAILED');sessions.delete(id);return {disposed:true}}
  });
 }
