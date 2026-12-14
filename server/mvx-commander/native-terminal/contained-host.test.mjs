@@ -32,13 +32,15 @@ async function fixture(t){
   });
  }
  async function call(op,params={}){const r=await request(op,params);assert.equal(r.ok,true,JSON.stringify(r));return r.result}
- async function close(){
-  await call('close');child.stdin.end();const end=await exited;assert.equal(end.code,0,stderr);assert.equal(end.signal,null);
+ async function drain(expected=0){
+  child.stdin.end();const end=await exited;assert.equal(end.code,expected,stderr);assert.equal(end.signal,null);
   const marker=stderr.split(/\r?\n/).find(x=>x.startsWith('MVC_JOB_FINAL '));
   assert.ok(marker,stderr);return JSON.parse(marker.slice('MVC_JOB_FINAL '.length));
  }
+ async function close(){await call('close');return drain()}
+ async function invalidFrame(){child.stdin.write('not-json\n');return drain(1)}
  t.after(async()=>{if(child.exitCode===null&&child.signalCode===null){child.stdin.end();let timer;try{await Promise.race([exited,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('SUPERVISOR_NOT_EXITED')),15000)})])}finally{clearTimeout(timer)}}lines.close();await rm(workspace,{recursive:true,force:true,maxRetries:5,retryDelay:100})});
- return {call,request,close};
+ return {call,request,close,drain,invalidFrame};
 }
 async function until(call,id,needle){
  let cursor=0,out='';
@@ -64,4 +66,13 @@ test('fixed profiles and owner labels cannot be overridden through local protoco
 test('closing host cancels live native session before supervisor exits',{timeout:90000},async t=>{
  const {call,close}=await fixture(t);const s=await call('start',{program:'tty'});await until(call,s.id,'READY:true');
  const stats=await close();assert.equal(stats.active_processes,0);assert.ok(stats.total_processes>=2);
+});
+
+test('EOF closes active native session and drains job without explicit close',{timeout:90000},async t=>{
+ const {call,drain}=await fixture(t);const s=await call('start',{program:'tty'});await until(call,s.id,'READY:true');
+ const stats=await drain();assert.equal(stats.active_processes,0);assert.ok(stats.total_processes>=2);
+});
+test('malformed frame fails closed and leaves the contained job empty',{timeout:90000},async t=>{
+ const {call,invalidFrame}=await fixture(t);const s=await call('start',{program:'tty'});await until(call,s.id,'READY:true');
+ const stats=await invalidFrame();assert.equal(stats.active_processes,0);assert.ok(stats.total_processes>=2);
 });
