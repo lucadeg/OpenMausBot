@@ -1,4 +1,7 @@
 import os
+import ctypes as C
+from ctypes import wintypes as W
+import subprocess
 import shutil
 import sys
 import time
@@ -120,6 +123,64 @@ class JobTests(unittest.TestCase):
         j=self.job()
         j.start(sys.executable, ["-c","import os;assert 'MVC_TEST_SECRET' not in os.environ"])
         self.assertEqual(j.wait(10000),0)
+
+    def test_kernel_kill_on_supervisor_exit(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node)
+        # A controlled supervisor exits without close(); the OS must close its
+        # noninheritable Job Object handle and terminate the contained child.
+        helper = (
+            "from job import Job;import sys,os;"
+            "j=Job(sys.argv[1]);"
+            "print(j.start(sys.argv[2],['-e','setTimeout(()=>{},15000)']),flush=True);"
+            "sys.stdin.readline();os._exit(0)"
+        )
+        p = subprocess.Popen(
+            [sys.executable, "-c", helper, str(self.root), node],
+            cwd=str(Path(__file__).resolve().parent),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        kernel = C.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+        kernel.OpenProcess.restype = W.HANDLE
+        kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+        kernel.WaitForSingleObject.restype = W.DWORD
+        kernel.CloseHandle.argtypes = [W.HANDLE]
+        kernel.CloseHandle.restype = W.BOOL
+        h = None
+        try:
+            # Read the PID asynchronously; no unbounded pipe wait.
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                line = pool.submit(p.stdout.readline)
+                try:
+                    pid = int(line.result(timeout=8).strip())
+                except concurrent.futures.TimeoutError:
+                    p.stdin.close()
+                    p.kill()
+                    raise
+            h = kernel.OpenProcess(0x00100000, False, pid)
+            self.assertTrue(h, "contained child handle unavailable")
+            self.assertEqual(kernel.WaitForSingleObject(h, 0), 258)
+            p.stdin.write("\n")
+            p.stdin.flush()
+            self.assertEqual(p.wait(timeout=8), 0)
+            self.assertEqual(kernel.WaitForSingleObject(h, 5000), 0,
+                             "child remained alive after supervisor exit")
+        finally:
+            if p.poll() is None:
+                if not p.stdin.closed:
+                    p.stdin.close()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+            if h:
+                kernel.CloseHandle(h)
+            for stream in (p.stdin, p.stdout, p.stderr):
+                stream.close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
