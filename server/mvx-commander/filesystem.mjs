@@ -53,20 +53,21 @@ export async function createScopedFilesystem(workspace,{maxBytes=8*1024*1024,max
     }
     return {p,s};
   }
-  async function readAt(name){
+  async function readAt(name,byteLimit=maxBytes){
+    const limit=Math.min(maxBytes,byteLimit);
     const {p,s}=await locate(name);
     if(!s.isFile())fail('NOT_FILE');
-    if(s.size>maxBytes)fail('SIZE_LIMIT');
+    if(s.size>limit)fail('SIZE_LIMIT');
     const f=await open(p,constants.O_RDONLY|(process.platform==='win32'?0:(constants.O_NOFOLLOW||0)));
     try{
       const current=await f.stat();
       if(!current.isFile()||isLink(current)||!sameFile(current,s))fail('FILE_CHANGED');
-      const buf=Buffer.alloc(Math.min(maxBytes+1,current.size+1));
-      if(current.size>maxBytes)fail('SIZE_LIMIT');
+      const buf=Buffer.alloc(Math.min(limit+1,current.size+1));
+      if(current.size>limit)fail('SIZE_LIMIT');
       let n=0;
       while(n<buf.length){const r=await f.read(buf,n,buf.length-n,n);if(!r.bytesRead)break;n+=r.bytesRead}
       const after=await f.stat();
-      if(n>maxBytes)fail('SIZE_LIMIT');
+      if(n>limit)fail('SIZE_LIMIT');
       if(n!==current.size||after.size!==current.size||after.mtimeMs!==current.mtimeMs||after.ctimeMs!==current.ctimeMs||isLink(after))fail('FILE_CHANGED');
       const data=buf.subarray(0,n);return {data,size:n,sha256:digest(data)};
     }finally{await f.close()}
@@ -120,7 +121,7 @@ export async function createScopedFilesystem(workspace,{maxBytes=8*1024*1024,max
     const start=await locate(base,{allowRoot:true});
     if(!start.s.isDirectory())fail('NOT_DIRECTORY');
     // Escape the user's literal; Unicode case-insensitive matching preserves source offsets.
-    const literal=query.replace(/[.*+?^\x24{}()|[\]\\]/g,'\\  return Object.freeze({');
+    const literal=query.replace(/[.*+?^$\\{}()[\]|]/g, ch=>'\\'+ch);
     const matcher=new RegExp(literal,caseSensitive?'gu':'giu');
     const matches=[],reasons=new Set(),skipped={};
     let visited=0,scannedBytes=0,stopped=false;
@@ -152,9 +153,8 @@ export async function createScopedFilesystem(workspace,{maxBytes=8*1024*1024,max
             }
             if(s.size>maxBytes){skip('SIZE_LIMIT');continue}
             if(s.size>maxScanBytes-scannedBytes){reasons.add('SCAN_LIMIT');stopped=true;return}
-            const r=await readAt(name);
+            const r=await readAt(name,maxScanBytes-scannedBytes);
             scannedBytes+=r.size;
-            if(scannedBytes>maxScanBytes)fail('FILE_CHANGED');
             if(r.data.includes(0)){skip('BINARY');continue}
             let content;
             try{content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(r.data)}catch{skip('INVALID_UTF8');continue}
