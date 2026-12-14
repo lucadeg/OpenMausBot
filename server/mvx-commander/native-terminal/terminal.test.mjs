@@ -71,3 +71,9 @@ test('close terminates active session and retains terminal state',async t=>{
 test('native platform shell profiles execute fixed smoke commands',async t=>{
  const m=await fixture(t);for(const [program,marker] of process.platform==='win32'?[['powershell','MVC_PS_OK'],['cmd','MVC_CMD_OK']]:[['bash','MVC_BASH_OK']]){const s=await m.start('a',{program});const r=await m.waitExit('a',s.id);assert.equal(r.exitCode,0);assert.ok((await m.read('a',s.id)).text.includes(marker));}
 });
+
+test('manager close bypasses saturated public waiter capacity',async t=>{
+ const m=await fixture(t,{maxWaiters:1});const s=await m.start('a',{program:'tty'});await until(m,s.id,'TTY:true:true');
+ const waiting=m.waitExit('a',s.id,{timeoutMs:10000});await rejects(m.waitExit('a',s.id),'WAITER_LIMIT');await m.close();
+ const end=await waiting;assert.equal(end.timedOut,false);assert.equal(end.state,'exited');assert.equal(end.reason,'MANAGER_CLOSED');assert.equal(end.terminationUnconfirmed,false);assert.equal(end.cleanupError,null);
+});
