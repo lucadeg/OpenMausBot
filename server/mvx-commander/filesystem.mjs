@@ -6,7 +6,7 @@
  * prevented by path checks alone. OS sandbox/handle-based confinement is a release gate.
  */
 import {constants} from 'node:fs';
-import {lstat, realpath, open, mkdir, readdir, rename, link, unlink} from 'node:fs/promises';
+import {lstat, realpath, open, mkdir, opendir, rename, link, unlink} from 'node:fs/promises';
 import {resolve, join, relative, isAbsolute, sep, dirname} from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 
@@ -39,10 +39,11 @@ export async function createScopedFilesystem(workspace,{maxBytes=8*1024*1024,max
   async function checkRoot(){
     const s=await lstat(root);
     if(!s.isDirectory()||s.isSymbolicLink()||!sameFile(rootStat,s))fail('ROOT_CHANGED');
+    return s;
   }
   async function locate(name,{allowRoot=false,missing=false}={}){
-    const parts=segments(name,allowRoot);await checkRoot();
-    let p=root,s=rootStat;
+    const parts=segments(name,allowRoot);const currentRoot=await checkRoot();
+    let p=root,s=currentRoot;
     for(let i=0;i<parts.length;i++){
       p=join(p,parts[i]);s=await statOrMissing(p);
       if(!s){if(missing&&i===parts.length-1)return {p,s:null};fail('NOT_FOUND')}
@@ -99,15 +100,107 @@ export async function createScopedFilesystem(workspace,{maxBytes=8*1024*1024,max
       if(owned)await unlink(temp).catch(e=>{if(e.code!=='ENOENT')throw e});
     }
   }
+  async function boundedEntries(p){
+    const entries=[];
+    const handle=await opendir(p);
+    for await(const entry of handle){
+      if(entries.length>=maxEntries)fail('ENTRY_LIMIT');
+      entries.push(entry);
+    }
+    return entries.filter(e=>!e.name.toLowerCase().startsWith('.mvx-commander-tmp-')).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+  }
+  function expectedHash(expected){
+    if(typeof expected!=='string'||!hashPattern.test(expected))fail('INVALID_EXPECTED_HASH');
+  }
+  async function searchAt(options){
+    if(!options||typeof options!=='object'||Array.isArray(options))fail('INVALID_SEARCH');
+    const {query,mode='name',root:base='.',caseSensitive=false,maxResults=100,maxVisited=1000,maxScanBytes=16*1024*1024,maxDepth=8}=options;
+    const validLimit=(n,max)=>Number.isSafeInteger(n)&&n>=1&&n<=max;
+    if(typeof query!=='string'||!query||query.length>256||/[\r\n\x00]/.test(query)||!['name','content'].includes(mode)||typeof caseSensitive!=='boolean'||!validLimit(maxResults,1000)||!validLimit(maxVisited,10000)||!validLimit(maxScanBytes,64*1024*1024)||!validLimit(maxDepth,32))fail('INVALID_SEARCH');
+    const start=await locate(base,{allowRoot:true});
+    if(!start.s.isDirectory())fail('NOT_DIRECTORY');
+    // Escape the user's literal; Unicode case-insensitive matching preserves source offsets.
+    const literal=query.replace(/[.*+?^\x24{}()|[\]\\]/g,'\\  return Object.freeze({');
+    const matcher=new RegExp(literal,caseSensitive?'gu':'giu');
+    const matches=[],reasons=new Set(),skipped={};
+    let visited=0,scannedBytes=0,stopped=false;
+    const skip=code=>{reasons.add(code);skipped[code]=(skipped[code]||0)+1};
+    const known=new Set(['LINK_DENIED','PATH_ESCAPE','NOT_FOUND','NOT_DIRECTORY','FILE_CHANGED','NOT_FILE','SIZE_LIMIT','ENTRY_LIMIT','INVALID_PATH','EACCES','EPERM','ENOENT','ENOTDIR']);
+    function add(match){
+      if(matches.length>=maxResults){reasons.add('RESULT_LIMIT');stopped=true;return false}
+      matches.push(match);return true;
+    }
+    async function walk(dir,depth){
+      let entries;
+      try{entries=await boundedEntries((await locate(dir,{allowRoot:true})).p)}
+      catch(e){if(!known.has(e.code))throw e;skip(e.code);return}
+      for(const entry of entries){
+        if(stopped)return;
+        if(visited>=maxVisited){reasons.add('VISIT_LIMIT');stopped=true;return}
+        visited++;
+        const name=dir==='.'?entry.name:dir+'/'+entry.name;
+        try{
+          const {s}=await locate(name);
+          if(s.isDirectory()){
+            if(depth>=maxDepth){reasons.add('DEPTH_LIMIT');continue}
+            await walk(name,depth+1);
+          }else if(s.isFile()){
+            if(mode==='name'){
+              matcher.lastIndex=0;
+              if(matcher.test(entry.name))add({path:name});
+              continue;
+            }
+            if(s.size>maxBytes){skip('SIZE_LIMIT');continue}
+            if(s.size>maxScanBytes-scannedBytes){reasons.add('SCAN_LIMIT');stopped=true;return}
+            const r=await readAt(name);
+            scannedBytes+=r.size;
+            if(scannedBytes>maxScanBytes)fail('FILE_CHANGED');
+            if(r.data.includes(0)){skip('BINARY');continue}
+            let content;
+            try{content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(r.data)}catch{skip('INVALID_UTF8');continue}
+            const lines=content.split(/\r\n|\r|\n/);
+            for(let i=0;i<lines.length&&!stopped;i++){
+              matcher.lastIndex=0;
+              let m;
+              while((m=matcher.exec(lines[i]))!==null){if(!add({path:name,line:i+1,column:m.index+1}))break}
+            }
+          }else skip('NOT_FILE');
+        }catch(e){if(!known.has(e.code))throw e;skip(e.code)}
+      }
+    }
+    await walk(base,1);
+    return {matches,complete:reasons.size===0,reasons:[...reasons].sort(),skipped,visited,scannedBytes};
+  }
   return Object.freeze({
     read:name=>serial(()=>readAt(name)),
     list:name=>serial(async()=>{
       const {p,s}=await locate(name,{allowRoot:true});
       if(!s.isDirectory())fail('NOT_DIRECTORY');
-      const entries=await readdir(p,{withFileTypes:true});
-      if(entries.length>maxEntries)fail('ENTRY_LIMIT');
-      return entries.filter(e=>!e.name.toLowerCase().startsWith('.mvx-commander-tmp-')).map(e=>({name:e.name,kind:e.isSymbolicLink()?'link':e.isDirectory()?'directory':e.isFile()?'file':'other'})).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+      const entries=await boundedEntries(p);
+      return entries.map(e=>({name:e.name,kind:e.isSymbolicLink()?'link':e.isDirectory()?'directory':e.isFile()?'file':'other'})).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
     }),
+    info:(name,options={})=>serial(async()=>{
+      if(!options||typeof options!=='object'||Array.isArray(options)||(options.hash!==undefined&&typeof options.hash!=='boolean'))fail('INVALID_OPTIONS');
+      const {s}=await locate(name,{allowRoot:true});
+      const kind=s.isDirectory()?'directory':s.isFile()?'file':'other';
+      const out={path:name,kind,size:s.size,modifiedAt:s.mtime.toISOString()};
+      if(options.hash){if(kind!=='file')fail('NOT_FILE');const r=await readAt(name);out.sha256=r.sha256;out.size=r.size}
+      return out;
+    }),
+    copy:(from,to,expected)=>serial(async()=>{
+      expectedHash(expected);
+      const before=await readAt(from);if(before.sha256!==expected)fail('CONFLICT');
+      return writeAt(to,before.data,null);
+    }),
+    append:(name,value,expected)=>serial(async()=>{
+      expectedHash(expected);
+      if(typeof value!=='string'&&!Buffer.isBuffer(value)&&!(value instanceof Uint8Array))fail('INVALID_CONTENT');
+      const before=await readAt(name);if(before.sha256!==expected)fail('CONFLICT');
+      const extraSize=typeof value==='string'?Buffer.byteLength(value):value.byteLength;
+      if(extraSize>maxBytes-before.size)fail('SIZE_LIMIT');
+      return writeAt(name,Buffer.concat([before.data,Buffer.from(value)]),expected);
+    }),
+    search:options=>serial(()=>searchAt(options)),
     mkdir:name=>serial(async()=>{
       const {p,s}=await locate(name,{missing:true});if(s)fail('CONFLICT');
       await mkdir(p,{mode:0o700});return {created:true};
