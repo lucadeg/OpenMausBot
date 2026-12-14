@@ -71,7 +71,7 @@ export async function createNativeTerminal({workspace,programs,maxActive=4,maxSe
   if(closed)fail('MANAGER_CLOSED');
   if(sessions.size>=maxSessions)fail('SESSION_LIMIT');
   if([...sessions.values()].filter(s=>!terminal(s)).length>=maxActive)fail('ACTIVE_LIMIT');
-  const child=pty.spawn(p.executable,[...p.args],{name:'xterm-256color',cwd:root,env:{...env},cols,rows,...(process.platform==='win32'?{useConpty:true}:{})});
+  const child=pty.spawn(p.executable,[...p.args],{name:'xterm-256color',cwd:root,env:{...env},cols,rows,...(process.platform==='win32'?{useConpty:true,useConptyDll:true}:{})});
   const s={id:randomUUID(),owner,program,child,cols,rows,state:'running',createdAt:new Date().toISOString(),exitCode:null,signal:null,reason:null,terminationUnconfirmed:false,text:'',total:0,inputChars:0,waiters:new Set()};
   sessions.set(s.id,s);
   const data=child.onData(chunk=>{s.total+=chunk.length;s.text=(s.text+chunk).slice(-maxOutputChars);notify(s)});
