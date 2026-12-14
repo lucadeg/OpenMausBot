@@ -2,7 +2,8 @@
 
 No remote interface, authentication, filesystem sandbox, or arbitrary PID admission.
 One new process per job, assigned while suspended; descendants inherit the job.
-Not integrated with the PTY or Node manager. Kernel limits are not security isolation.
+Optional stdio inheritance is restricted to three explicitly duplicated handles.
+Kernel limits are not security isolation.
 """
 import ctypes as C
 from ctypes import wintypes as W
@@ -10,6 +11,9 @@ import os
 from pathlib import Path
 import subprocess
 import time
+import sys
+import _winapi
+import msvcrt
 
 if os.name != "nt":
     raise ImportError("Windows Job Objects require Windows")
@@ -137,7 +141,7 @@ class Job:
             raise JobError("JOB_CLOSED")
         return self._job
 
-    def start(self, executable, args):
+    def start(self, executable, args, *, inherit_stdio=False):
         h = self._require()
         if self._started:
             raise JobError("ALREADY_STARTED")
@@ -156,9 +160,33 @@ class Job:
         si.cb = C.sizeof(si)
         pi = ProcessInfo()
         self._started = True
-        checked(create_process(exe, C.create_unicode_buffer(command), None, None, False,
-                               0x4 | 0x400 | 0x08000000, C.cast(block,C.c_void_p),
-                               str(self.root), C.byref(si), C.byref(pi)), "CreateProcessW")
+        if inherit_stdio is True:
+            # STARTUPINFOEX with explicit handle list. No global inheritance of
+            # the Job Object, process handles or other ambient descriptors.
+            handles = []
+            current = _winapi.GetCurrentProcess()
+            try:
+                for stream in (sys.stdin, sys.stdout, sys.stderr):
+                    handles.append(_winapi.DuplicateHandle(
+                        current, msvcrt.get_osfhandle(stream.fileno()), current,
+                        0, True, _winapi.DUPLICATE_SAME_ACCESS))
+                startup = subprocess.STARTUPINFO()
+                startup.dwFlags = subprocess.STARTF_USESTDHANDLES
+                startup.hStdInput, startup.hStdOutput, startup.hStdError = handles
+                startup.lpAttributeList = {"handle_list": handles}
+                hp, ht, pid, tid = _winapi.CreateProcess(
+                    exe, command, None, None, True,
+                    0x4 | 0x400 | 0x08000000, env, str(self.root), startup)
+                pi.hProcess, pi.hThread, pi.dwProcessId, pi.dwThreadId = hp, ht, pid, tid
+            finally:
+                for handle in handles:
+                    _winapi.CloseHandle(handle)
+        elif inherit_stdio is False:
+            checked(create_process(exe, C.create_unicode_buffer(command), None, None, False,
+                                   0x4 | 0x400 | 0x08000000, C.cast(block,C.c_void_p),
+                                   str(self.root), C.byref(si), C.byref(pi)), "CreateProcessW")
+        else:
+            raise ValueError("inherit_stdio")
         assigned = False
         try:
             checked(assign(h, pi.hProcess), "AssignProcessToJobObject")
