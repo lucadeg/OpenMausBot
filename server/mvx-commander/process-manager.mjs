@@ -34,10 +34,12 @@ function ring(limit){
 }
 export async function createProcessManager({
  workspace,programs,maxActive=4,maxSessions=32,maxOutputBytes=65536,maxInputBytes=16384,
- defaultTimeoutMs=30000,maxTimeoutMs=300000
+ defaultTimeoutMs=30000,maxTimeoutMs=300000,maxSessionsPerOwner=maxSessions,
+ maxActivePerOwner=Math.min(maxActive,maxSessionsPerOwner),maxWaitersPerSession=8,maxTotalInputBytes=1048576
 }={}){
  if(typeof workspace!=='string'||!isAbsolute(workspace))fail('INVALID_ROOT');
  if(!valid(maxActive,1,16)||!valid(maxSessions,maxActive,128)||!valid(maxOutputBytes,1,1048576)||!valid(maxInputBytes,1,65536)||!valid(maxTimeoutMs,100,3600000)||!valid(defaultTimeoutMs,100,maxTimeoutMs))fail('INVALID_LIMIT');
+ if(!valid(maxSessionsPerOwner,1,maxSessions)||!valid(maxActivePerOwner,1,Math.min(maxActive,maxSessionsPerOwner))||!valid(maxWaitersPerSession,1,32)||!valid(maxTotalInputBytes,maxInputBytes,16777216))fail('INVALID_LIMIT');
  const initial=await lstat(workspace);
  if(!initial.isDirectory()||initial.isSymbolicLink())fail('INVALID_ROOT');
  const root=await realpath(workspace),rootStat=await lstat(root);
@@ -55,7 +57,7 @@ export async function createProcessManager({
  const environment={};
  for(const k of ['SystemRoot','SYSTEMROOT','WINDIR','LANG','LC_ALL'])if(typeof process.env[k]==='string')environment[k]=process.env[k];
  function view(s){
-  return {id:s.id,program:s.program,state:s.state,pid:s.child.pid??null,createdAt:s.createdAt,exitCode:s.exitCode,signal:s.signal,reason:s.reason,outputIncomplete:s.outputIncomplete,inputOpen:!s.inputClosed&&!terminal(s)};
+  return {id:s.id,program:s.program,state:s.state,pid:s.child.pid??null,createdAt:s.createdAt,exitCode:s.exitCode,signal:s.signal,reason:s.reason,outputIncomplete:s.outputIncomplete,terminationUnconfirmed:s.terminationUnconfirmed,inputAcceptedBytes:s.inputAcceptedBytes,inputOpen:!s.inputClosed&&!terminal(s)};
  }
  function get(owner,id){
   const s=sessions.get(id);
@@ -81,14 +83,15 @@ export async function createProcessManager({
   clearTimeout(s.timer);clearTimeout(s.drainTimer);
   s.state=failed?'failed':'exited';s.exitCode=code??null;s.signal=signal??null;
   s.reason??=failed?'START_FAILED':'EXITED';s.inputClosed=true;
-  s.resolveDone();
+  s.terminationUnconfirmed=false;
+  s.resolveDone();notify(s);
  }
  function stop(s,reason){
   if(terminal(s)||s.reason!==null)return;
   s.reason=reason;s.inputClosed=true;s.child.stdin.destroy();
   // Only the child object owned by this manager, never an externally supplied PID.
   if(s.child.exitCode===null&&s.child.signalCode===null){
-   if(!s.child.kill('SIGKILL'))s.terminationUnconfirmed=true;
+   try{if(!s.child.kill('SIGKILL'))s.terminationUnconfirmed=true}catch{s.terminationUnconfirmed=true}
   }
  }
  async function start(owner,request){
@@ -105,12 +108,15 @@ export async function createProcessManager({
   if(closed)fail('MANAGER_CLOSED');
   if(sessions.size>=maxSessions)fail('SESSION_LIMIT');
   if([...sessions.values()].filter(s=>!terminal(s)).length>=maxActive)fail('ACTIVE_LIMIT');
+  const owned=[...sessions.values()].filter(s=>s.owner===owner);
+  if(owned.length>=maxSessionsPerOwner)fail('OWNER_SESSION_LIMIT');
+  if(owned.filter(s=>!terminal(s)).length>=maxActivePerOwner)fail('OWNER_ACTIVE_LIMIT');
   const child=spawn(entry.executable,argv,{cwd:working,env:{...environment},shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
   let resolveDone;
   const done=new Promise(resolve=>{resolveDone=resolve});
-  const s={id:randomUUID(),owner,program,child,done,resolveDone,state:'running',createdAt:new Date().toISOString(),exitCode:null,signal:null,reason:null,inputClosed:false,inputBusy:false,outputIncomplete:false,terminationUnconfirmed:false,stdout:ring(maxOutputBytes),stderr:ring(maxOutputBytes)};
+  const s={id:randomUUID(),owner,program,child,done,resolveDone,state:'running',createdAt:new Date().toISOString(),exitCode:null,signal:null,reason:null,inputClosed:false,inputBusy:false,inputAcceptedBytes:0,inputAttemptedBytes:0,waiters:new Set(),outputIncomplete:false,terminationUnconfirmed:false,stdout:ring(maxOutputBytes),stderr:ring(maxOutputBytes)};
   sessions.set(s.id,s);
-  child.stdout.on('data',b=>s.stdout.push(b));child.stderr.on('data',b=>s.stderr.push(b));
+  child.stdout.on('data',b=>{s.stdout.push(b);notify(s)});child.stderr.on('data',b=>{s.stderr.push(b);notify(s)});
   child.stdout.on('error',()=>{s.outputIncomplete=true});child.stderr.on('error',()=>{s.outputIncomplete=true});
   child.stdin.on('error',()=>{s.inputClosed=true});
   child.once('error',()=>{s.reason??='START_FAILED';if(!child.pid)finish(s,null,null,true);else s.outputIncomplete=true});
@@ -130,9 +136,54 @@ export async function createProcessManager({
   if(typeof value!=='string'&&!Buffer.isBuffer(value)&&!(value instanceof Uint8Array))fail('INVALID_INPUT');
   const size=typeof value==='string'?Buffer.byteLength(value):value.byteLength;
   if(size>maxInputBytes)fail('INPUT_LIMIT');
-  s.inputBusy=true;
-  try{await new Promise((resolve,reject)=>s.child.stdin.write(Buffer.from(value),e=>e?reject(err('INPUT_CLOSED')):resolve()));return {acceptedBytes:size}}
+  if(size>maxTotalInputBytes-s.inputAttemptedBytes)fail('TOTAL_INPUT_LIMIT');
+  s.inputAttemptedBytes+=size;s.inputBusy=true;
+  try{await new Promise((resolve,reject)=>s.child.stdin.write(Buffer.from(value),e=>e?reject(err('INPUT_CLOSED')):resolve()));s.inputAcceptedBytes+=size;return {acceptedBytes:size}}
   finally{s.inputBusy=false}
+ }
+ function notify(s){for(const check of [...s.waiters])check()}
+ function waitOptions(options,keys){
+  if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(k=>!keys.includes(k)))fail('INVALID_WAIT');
+  const {timeoutMs=30000,signal}=options;
+  if(!valid(timeoutMs,1,60000)||(signal!==undefined&&!(signal instanceof AbortSignal)))fail('INVALID_WAIT');
+  if(signal?.aborted)fail('WAIT_ABORTED');
+  return {timeoutMs,signal};
+ }
+ function awaitCondition(s,opts,snapshot,ready){
+  const first=snapshot();
+  if(ready(first))return Promise.resolve({...first,timedOut:false});
+  if(s.waiters.size>=maxWaitersPerSession)fail('WAITER_LIMIT');
+  return new Promise((resolve,reject)=>{
+   let timer,finished=false;
+   const cleanup=()=>{
+    if(finished)return false;
+    finished=true;clearTimeout(timer);s.waiters.delete(check);opts.signal?.removeEventListener('abort',abort);return true;
+   };
+   const abort=()=>{if(cleanup())reject(err('WAIT_ABORTED'))};
+   const settle=(timedOut)=>{
+    if(finished)return;
+    try{const value=snapshot();if((timedOut||ready(value))&&cleanup())resolve({...value,timedOut:timedOut&&!ready(value)})}
+    catch(e){if(cleanup())reject(e)}
+   };
+   const check=()=>settle(false);
+   s.waiters.add(check);opts.signal?.addEventListener('abort',abort,{once:true});
+   timer=setTimeout(()=>settle(true),opts.timeoutMs);
+   if(opts.signal?.aborted)abort();else check();
+  });
+ }
+ function readSnapshot(s,options){
+  if(!options||typeof options!=='object'||Array.isArray(options))fail('INVALID_READ');
+  const {stream='stdout',cursor=0,maxBytes=65536}=options;
+  if(!['stdout','stderr'].includes(stream)||!valid(cursor,0,Number.MAX_SAFE_INTEGER)||!valid(maxBytes,1,1048576))fail('INVALID_READ');
+  return {...s[stream].read(cursor,maxBytes),state:s.state,outputIncomplete:s.outputIncomplete};
+ }
+ async function waitExit(owner,id,options={}){
+  const s=get(owner,id),opts=waitOptions(options,['timeoutMs','signal']);
+  return awaitCondition(s,opts,()=>({session:view(s)}),r=>terminal(r.session));
+ }
+ async function waitOutput(owner,id,options={}){
+  const s=get(owner,id),opts=waitOptions(options,['stream','cursor','maxBytes','timeoutMs','signal']);
+  return awaitCondition(s,opts,()=>readSnapshot(s,options),r=>r.data.length>0||r.droppedBytes>0||terminal(r));
  }
  let closePromise;
  function close(){
@@ -148,15 +199,11 @@ export async function createProcessManager({
   return closePromise;
  }
  return Object.freeze({
-  start,write,close,
+  start,write,close,waitExit,waitOutput,
   status:async(owner,id)=>view(get(owner,id)),
   list:async owner=>{if(!ownerId(owner))fail('INVALID_OWNER');return [...sessions.values()].filter(s=>s.owner===owner).map(view)},
   read:async(owner,id,options={})=>{
-   const s=get(owner,id);
-   if(!options||typeof options!=='object'||Array.isArray(options))fail('INVALID_READ');
-   const {stream='stdout',cursor=0,maxBytes=65536}=options;
-   if(!['stdout','stderr'].includes(stream)||!valid(cursor,0,Number.MAX_SAFE_INTEGER)||!valid(maxBytes,1,1048576))fail('INVALID_READ');
-   return {...s[stream].read(cursor,maxBytes),state:s.state,outputIncomplete:s.outputIncomplete};
+   return readSnapshot(get(owner,id),options);
   },
   endInput:async(owner,id)=>{
    const s=get(owner,id);if(s.inputBusy)fail('INPUT_BUSY');
