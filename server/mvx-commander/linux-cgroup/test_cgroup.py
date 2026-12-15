@@ -2,10 +2,11 @@ import os
 import sys
 import time
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from cgroup import Cgroup, CgroupError, validate_limits, gate_exec
+from cgroup import Cgroup, CgroupError, validate_limits, gate_exec, write_control
 
 class LocalTests(unittest.TestCase):
     def test_limit_validation(self):
@@ -45,6 +46,46 @@ class LocalTests(unittest.TestCase):
         with patch("os.execve",side_effect=OSError("test")) as execute:
             self.assertEqual(gate_exec(r,sys.executable,["-c","pass"],{},Path.cwd()),126)
             execute.assert_called_once_with(sys.executable,[sys.executable,"-c","pass"],{})
+
+    def test_missing_control_is_not_created(self):
+        with tempfile.TemporaryDirectory() as d:
+            control=Path(d)/"cgroup.procs"
+            with self.assertRaises(FileNotFoundError):
+                write_control(control,123)
+            self.assertFalse(control.exists())
+
+    def test_real_bootstrap_release_and_eof(self):
+        helper=Path(__file__).with_name("cgroup.py").resolve()
+        for release,expected in ((b"G",0),(b"",125),(b"X",125)):
+            with self.subTest(release=release), tempfile.TemporaryDirectory() as d:
+                root=Path(d)
+                marker=root/"launched"
+                r,w=os.pipe()
+                p=None
+                try:
+                    p=subprocess.Popen([sys.executable,"-I","-S",str(helper),
+                        "--gate",str(r),sys.executable,str(root),"-c",
+                        "from pathlib import Path;Path('launched').write_text('ok')"],
+                        pass_fds=(r,),close_fds=True,env={})
+                    os.close(r)
+                    r=None
+                    time.sleep(.1)
+                    self.assertIsNone(p.poll())
+                    self.assertFalse(marker.exists())
+                    if release:
+                        os.write(w,release)
+                    os.close(w)
+                    w=None
+                    self.assertEqual(p.wait(timeout=5),expected)
+                    self.assertEqual(marker.exists(),release==b"G")
+                finally:
+                    if r is not None:
+                        os.close(r)
+                    if w is not None:
+                        os.close(w)
+                    if p is not None and p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=5)
 
     def test_live_kernel_read_only_rejection(self):
         root=Path("/sys/fs/cgroup")
